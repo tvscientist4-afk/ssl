@@ -3,6 +3,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from flask import Flask
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -18,7 +19,6 @@ from aiogram.client.telegram import TelegramAPIServer
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9071495798:AAFqAWzMkqG51HkrMYv8t58IQ8qA4tWk_iA")
 ADMIN_IDS = {5402699872, 8920511374}
-
 WORKER_URL = "https://sslchampionship.tvscientist4.workers.dev"
 
 logging.basicConfig(level=logging.INFO)
@@ -27,7 +27,7 @@ session = AiohttpSession(api=TelegramAPIServer.from_base(WORKER_URL))
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher(storage=MemoryStorage())
 
-# ---------- FLASK ДЛЯ RENDER ----------
+# ---------- FLASK ----------
 app = Flask(__name__)
 
 @app.route("/")
@@ -43,7 +43,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 # ---------- БАЗА ----------
-conn = sqlite3.connect("ssl_championship.db")
+conn = sqlite3.connect("ssl_championship.db", check_same_thread=False)
 cur = conn.cursor()
 
 cur.execute("""
@@ -64,6 +64,30 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT DEFAULT 'pending',
     game_id TEXT DEFAULT '',
     comment TEXT DEFAULT ''
+)
+""")
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS tournaments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT,
+    description TEXT,
+    max_players INTEGER DEFAULT 0,
+    end_time INTEGER,
+    message_chat_id INTEGER DEFAULT 0,
+    message_id INTEGER DEFAULT 0,
+    active INTEGER DEFAULT 1
+)
+""")
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS tournament_participants (
+    tournament_id INTEGER,
+    user_id INTEGER,
+    username TEXT,
+    is_vip INTEGER DEFAULT 0,
+    joined_at INTEGER,
+    PRIMARY KEY (tournament_id, user_id)
 )
 """)
 
@@ -142,7 +166,10 @@ def user_badge(user_id: int) -> str:
         return "💎"
     return ""
 
-# ---------- ПРОВЕРКА ВЛАДЕЛЬЦА МЕНЮ ----------
+def now_ts() -> int:
+    return int(time.time())
+
+# ---------- ПРОВЕРКА ВЛАДЕЛЬЦА ----------
 def check_owner(call: CallbackQuery, owner_id: int) -> bool:
     return call.from_user.id == owner_id
 
@@ -156,6 +183,9 @@ async def deny(call: CallbackQuery):
 class AdminFlow(StatesGroup):
     waiting_user_id = State()
     waiting_amount = State()
+    waiting_announce_text = State()
+    waiting_max_players = State()
+    waiting_duration = State()
 
 class BuyFlow(StatesGroup):
     waiting_game_id = State()
@@ -186,6 +216,14 @@ def admin_menu_kb(owner_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💎 Выдать VIP", callback_data=f"a:{owner_id}:vip_on")],
         [InlineKeyboardButton(text="🚫 Снять VIP", callback_data=f"a:{owner_id}:vip_off")],
         [InlineKeyboardButton(text="📋 Заказы", callback_data=f"a:{owner_id}:orders")],
+        [InlineKeyboardButton(text="🏆 Турниры", callback_data=f"a:{owner_id}:tournaments")],
+    ])
+
+def tournaments_menu_kb(owner_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🆕 Создать турнир", callback_data=f"a:{owner_id}:tour_new")],
+        [InlineKeyboardButton(text="📋 Список турниров", callback_data=f"a:{owner_id}:tour_list")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{owner_id}:menu")],
     ])
 
 def cancel_kb(owner_id: int) -> InlineKeyboardMarkup:
@@ -224,6 +262,82 @@ def back_to_menu_kb(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"m:{owner_id}:menu")]
     ])
+
+def tournament_join_kb(tour_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Участвовать", callback_data=f"t:join:{tour_id}")],
+    ])
+
+def tournament_admin_kb(owner_id: int, tour_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Участники", callback_data=f"t:list:{owner_id}:{tour_id}")],
+        [InlineKeyboardButton(text="🛑 Завершить", callback_data=f"t:stop:{owner_id}:{tour_id}")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{owner_id}:tour_list")],
+    ])
+
+# ---------- ТУРНИРЫ: ХЕЛПЕРЫ ----------
+def get_tournament(tour_id: int):
+    cur.execute("SELECT id, title, description, max_players, end_time, active FROM tournaments WHERE id=?", (tour_id,))
+    return cur.fetchone()
+
+def tournament_participants_count(tour_id: int) -> int:
+    cur.execute("SELECT COUNT(*) FROM tournament_participants WHERE tournament_id=?", (tour_id,))
+    return cur.fetchone()[0]
+
+def tournament_participants_list(tour_id: int):
+    cur.execute(
+        "SELECT user_id, username, is_vip, joined_at FROM tournament_participants "
+        "WHERE tournament_id=? ORDER BY is_vip DESC, joined_at ASC",
+        (tour_id,),
+    )
+    return cur.fetchall()
+
+def is_participant(tour_id: int, user_id: int) -> bool:
+    cur.execute(
+        "SELECT 1 FROM tournament_participants WHERE tournament_id=? AND user_id=?",
+        (tour_id, user_id),
+    )
+    return cur.fetchone() is not None
+
+def add_participant(tour_id: int, user_id: int, username: str, vip: int):
+    cur.execute(
+        "INSERT OR IGNORE INTO tournament_participants "
+        "(tournament_id, user_id, username, is_vip, joined_at) VALUES (?, ?, ?, ?, ?)",
+        (tour_id, user_id, username, vip, now_ts()),
+    )
+    conn.commit()
+
+def remove_participant(tour_id: int, user_id: int):
+    cur.execute(
+        "DELETE FROM tournament_participants WHERE tournament_id=? AND user_id=?",
+        (tour_id, user_id),
+    )
+    conn.commit()
+
+def build_tournament_text(tour_id: int) -> str:
+    row = get_tournament(tour_id)
+    if not row:
+        return "Турнир не найден"
+    _, title, desc, max_players, end_time, active = row
+    count = tournament_participants_count(tour_id)
+    limit_str = f"{count}/{max_players}" if max_players > 0 else f"{count} (без лимита)"
+    left = end_time - now_ts()
+    if left <= 0:
+        time_str = "⏰ время истекло"
+    else:
+        h = left // 3600
+        m = (left % 3600) // 60
+        s = left % 60
+        time_str = f"⏳ до конца: {h}ч {m}м {s}с"
+    status = "🟢 активен" if active else "🔴 завершён"
+    return (
+        f"🏆 <b>{title}</b>\n\n"
+        f"{desc}\n\n"
+        f"👥 Участников: <b>{limit_str}</b>\n"
+        f"{time_str}\n"
+        f"Статус: {status}\n\n"
+        f"💎 VIP проходят вне очереди и могут занять место вместо обычного участника."
+    )
 
 # ---------- ПОЛЬЗОВАТЕЛЬСКИЕ ХЕНДЛЕРЫ ----------
 @dp.message(Command("start"))
@@ -507,7 +621,7 @@ async def notify_admin_vip(uid: int, uname: str | None, price: int):
         except Exception as e:
             logging.warning(f"Не смог отправить VIP-уведомление админу {admin_id}: {e}")
 
-# ---------- ОБРАБОТКА ЗАКАЗОВ ----------
+# ---------- ЗАКАЗЫ ----------
 @dp.callback_query(F.data.startswith(("ov:", "od:", "ox:")))
 async def cb_order(call: CallbackQuery):
     prefix, owner_str, order_str = call.data.split(":", 2)
@@ -575,6 +689,135 @@ async def cb_order(call: CallbackQuery):
         except Exception:
             pass
 
+    await call.answer()
+
+# ---------- ТУРНИРЫ: УЧАСТИЕ ----------
+@dp.callback_query(F.data.startswith("t:join:"))
+async def cb_tour_join(call: CallbackQuery):
+    tour_id = int(call.data.split(":")[2])
+    uid = call.from_user.id
+    ensure_user(uid, call.from_user.username)
+
+    row = get_tournament(tour_id)
+    if not row:
+        await call.answer("Турнир не найден", show_alert=True); return
+    _, title, desc, max_players, end_time, active = row
+    if not active:
+        await call.answer("🔴 Турнир уже завершён.", show_alert=True); return
+    if now_ts() > end_time:
+        await call.answer("⏰ Время турнира истекло.", show_alert=True); return
+    if is_participant(tour_id, uid):
+        await call.answer("✅ Ты уже участвуешь в этом турнире.", show_alert=True); return
+
+    count = tournament_participants_count(tour_id)
+    vip = 1 if is_vip(uid) else 0
+    uname = call.from_user.username or call.from_user.full_name
+
+    # места есть — просто добавляем
+    if max_players == 0 or count < max_players:
+        add_participant(tour_id, uid, uname, vip)
+        await call.answer("✅ Ты записан в турнир!", show_alert=True)
+    else:
+        # мест нет
+        if not vip:
+            await call.answer("❌ Мест нет. Но ты можешь купить VIP, чтобы зайти вне очереди!", show_alert=True)
+            return
+
+        # VIP вытесняет последнего обычного (у кого is_vip=0 и самый поздний joined_at)
+        cur.execute(
+            "SELECT user_id, username FROM tournament_participants "
+            "WHERE tournament_id=? AND is_vip=0 ORDER BY joined_at DESC LIMIT 1",
+            (tour_id,),
+        )
+        victim = cur.fetchone()
+        if not victim:
+            await call.answer("❌ В турнире только VIP — мест нет.", show_alert=True)
+            return
+        victim_id, victim_name = victim
+        remove_participant(tour_id, victim_id)
+        add_participant(tour_id, uid, uname, 1)
+        await call.answer("💎 VIP прошёл вне очереди! Один обычный участник вытеснен.", show_alert=True)
+        try:
+            await bot.send_message(
+                victim_id,
+                f"❌ Тебя вытеснили из турнира «{title}» — VIP-игрок занял место.",
+            )
+        except Exception:
+            pass
+
+    # обновляем пост
+    text = build_tournament_text(tour_id)
+    try:
+        await bot.edit_message_text(
+            chat_id=row[6] if len(row) > 6 else call.message.chat.id,
+            message_id=row[7] if len(row) > 7 else call.message.message_id,
+            text=text,
+            reply_markup=tournament_join_kb(tour_id),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+# ---------- ТУРНИРЫ: АДМИН ----------
+@dp.callback_query(F.data.startswith("t:"))
+async def cb_tour_admin(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")
+    action = parts[1]
+
+    if action == "join":
+        await cb_tour_join(call); return
+
+    # админские действия
+    owner_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    if not is_admin(call.from_user.id):
+        await call.answer("Только админ", show_alert=True); return
+    if owner_id and call.from_user.id != owner_id:
+        await deny(call); return
+
+    uid_admin = call.from_user.id
+
+    if action == "list":
+        tour_id = int(parts[3])
+        await show_tour_participants(call, uid_admin, tour_id)
+        return
+
+    if action == "stop":
+        tour_id = int(parts[3])
+        cur.execute("UPDATE tournaments SET active=0 WHERE id=?", (tour_id,))
+        conn.commit()
+        await call.answer("🛑 Турнир завершён", show_alert=True)
+        await call.message.edit_text(
+            build_tournament_text(tour_id),
+            reply_markup=tournament_admin_kb(uid_admin, tour_id),
+            parse_mode="HTML",
+        )
+        return
+
+    await call.answer()
+
+async def show_tour_participants(call: CallbackQuery, admin_id: int, tour_id: int):
+    row = get_tournament(tour_id)
+    if not row:
+        await call.answer("Турнир не найден", show_alert=True); return
+    _, title, desc, max_players, end_time, active = row
+    players = tournament_participants_list(tour_id)
+    lines = []
+    for i, (uid, uname, vip, ts) in enumerate(players, 1):
+        tag = "💎" if vip else "👤"
+        lines.append(f"{i}. {tag} @{uname or '—'} (<code>{uid}</code>)")
+    if not lines:
+        lines = ["— пока никто —"]
+    text = (
+        f"🏆 <b>{title}</b>\n\n"
+        f"👥 Участников: <b>{len(players)}</b>"
+        + (f" / {max_players}" if max_players > 0 else " (без лимита)") + "\n\n"
+        + "\n".join(lines)
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data=f"t:list:{admin_id}:{tour_id}")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{admin_id}:tour_list")],
+    ])
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await call.answer()
 
 # ---------- ПЕРЕВОД (VIP) ----------
@@ -673,6 +916,22 @@ async def cb_admin(call: CallbackQuery, state: FSMContext):
                 "📋 <b>Заказы в ожидании</b>\n\nВыбери заказ:",
                 reply_markup=kb, parse_mode="HTML",
             )
+    elif action == "tournaments":
+        await call.message.edit_text(
+            "🏆 <b>Турниры</b>\n\nВыбери действие:",
+            reply_markup=tournaments_menu_kb(uid),
+            parse_mode="HTML",
+        )
+    elif action == "tour_list":
+        await show_tournaments_list(call, uid)
+    elif action == "tour_new":
+        await state.update_data(owner_id=uid)
+        await state.set_state(AdminFlow.waiting_announce_text)
+        await call.message.edit_text(
+            "🏆 <b>Новый турнир</b>\n\nОтправь <b>название и описание</b> одним сообщением:",
+            reply_markup=cancel_kb(uid),
+            parse_mode="HTML",
+        )
     elif action in ("give", "take", "setbal", "vip_on", "vip_off"):
         await state.update_data(action=action, owner_id=uid)
         await state.set_state(AdminFlow.waiting_user_id)
@@ -690,6 +949,110 @@ async def cb_admin(call: CallbackQuery, state: FSMContext):
         )
     await call.answer()
 
+async def show_tournaments_list(call: CallbackQuery, admin_id: int):
+    cur.execute(
+        "SELECT id, title, max_players, end_time, active FROM tournaments "
+        "ORDER BY id DESC LIMIT 10"
+    )
+    rows = cur.fetchall()
+    kb = []
+    for tid, title, mp, et, active in rows:
+        st = "🟢" if active else "🔴"
+        kb.append([InlineKeyboardButton(
+            text=f"{st} #{tid} {title}",
+            callback_data=f"t:list:{admin_id}:{tid}",
+        )])
+    kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{admin_id}:tournaments")])
+    text = "📋 <b>Турниры</b>\n\nВыбери турнир:" if rows else "📋 <b>Турниры</b>\n\nПока нет турниров."
+    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+
+# ---------- СОЗДАНИЕ ТУРНИРА (FSM) ----------
+@dp.message(AdminFlow.waiting_announce_text)
+async def tour_announce_text(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = message.text.strip()
+    if len(text) < 3:
+        await message.answer("Слишком коротко. Напиши название и описание:")
+        return
+    await state.update_data(announce_text=text)
+    await state.set_state(AdminFlow.waiting_max_players)
+    await message.answer(
+        "👥 Сколько человек максимум?\n\n"
+        "Отправь число (например, <code>10</code>), или <code>0</code> — без лимита.",
+        reply_markup=cancel_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+@dp.message(AdminFlow.waiting_max_players)
+async def tour_max_players(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    if not message.text.strip().isdigit():
+        await message.answer("Нужно число. Попробуй ещё раз:",
+                             reply_markup=cancel_kb(message.from_user.id))
+        return
+    mp = int(message.text.strip())
+    await state.update_data(max_players=mp)
+    await state.set_state(AdminFlow.waiting_duration)
+    await message.answer(
+        "⏳ Через сколько минут турнир закончится?\n\n"
+        "Отправь число минут (например, <code>60</code> — 1 час):",
+        reply_markup=cancel_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+@dp.message(AdminFlow.waiting_duration)
+async def tour_duration(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    if not message.text.strip().isdigit():
+        await message.answer("Нужно число минут. Попробуй ещё раз:",
+                             reply_markup=cancel_kb(message.from_user.id))
+        return
+    mins = int(message.text.strip())
+    if mins <= 0:
+        await message.answer("Время должно быть > 0. Попробуй ещё раз:",
+                             reply_markup=cancel_kb(message.from_user.id))
+        return
+
+    data = await state.get_data()
+    announce_text = data["announce_text"]
+    mp = data["max_players"]
+    end_time = now_ts() + mins * 60
+
+    # разделяем название и описание по первой строке
+    lines = announce_text.split("\n", 1)
+    title = lines[0].strip()[:64]
+    desc = lines[1].strip() if len(lines) > 1 else ""
+
+    cur.execute(
+        "INSERT INTO tournaments (title, description, max_players, end_time, active) VALUES (?, ?, ?, ?, 1)",
+        (title, desc, mp, end_time),
+    )
+    conn.commit()
+    tour_id = cur.lastrowid
+
+    await state.clear()
+
+    post_text = build_tournament_text(tour_id)
+    kb = tournament_join_kb(tour_id)
+
+    # отправляем пост в тот чат, где админ вызвал создание (если это группа/канал — туда; если ЛС — в ЛС)
+    sent = await message.answer(post_text, reply_markup=kb, parse_mode="HTML")
+    cur.execute(
+        "UPDATE tournaments SET message_chat_id=?, message_id=? WHERE id=?",
+        (sent.chat.id, sent.message_id, tour_id),
+    )
+    conn.commit()
+
+    await message.answer(
+        f"✅ Турнир #{tour_id} создан и опубликован.\n"
+        f"Чтобы участники видели кнопку — перешли пост в нужный чат/канал или создай в группе.",
+        reply_markup=admin_menu_kb(message.from_user.id),
+    )
+
+# ---------- ВЫДАЧА КОРОН / VIP (FSM) ----------
 @dp.message(AdminFlow.waiting_user_id)
 async def adm_user_id(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -765,12 +1128,6 @@ async def adm_amount(message: Message, state: FSMContext):
 
 # ---------- ЗАПУСК ----------
 async def main():
-    try:
-        me = await bot.get_me()
-        print(f"✅ Бот: @{me.username}")
-    except Exception as e:
-        print(f"❌ Ошибка: {e}")
-        return
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
