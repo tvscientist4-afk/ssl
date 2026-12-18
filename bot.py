@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS tournament_participants (
 )
 """)
 
+cur.execute("""
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT
+)
+""")
+
 for stmt in (
     "ALTER TABLE users ADD COLUMN is_vip INTEGER DEFAULT 0",
     "ALTER TABLE orders ADD COLUMN comment TEXT DEFAULT ''",
@@ -124,6 +131,14 @@ def ensure_user(user_id: int, username: str | None):
         "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
         (user_id, username),
     )
+    conn.commit()
+
+def save_chat(chat_id: int, title: str | None):
+    cur.execute(
+        "INSERT OR IGNORE INTO chats (chat_id, title) VALUES (?, ?)",
+        (chat_id, title),
+    )
+    cur.execute("UPDATE chats SET title=? WHERE chat_id=?", (title, chat_id))
     conn.commit()
 
 def get_user(user_id: int):
@@ -277,7 +292,11 @@ def tournament_admin_kb(owner_id: int, tour_id: int) -> InlineKeyboardMarkup:
 
 # ---------- ТУРНИРЫ: ХЕЛПЕРЫ ----------
 def get_tournament(tour_id: int):
-    cur.execute("SELECT id, title, description, max_players, end_time, active FROM tournaments WHERE id=?", (tour_id,))
+    cur.execute(
+        "SELECT id, title, description, max_players, end_time, active, "
+        "message_chat_id, message_id FROM tournaments WHERE id=?",
+        (tour_id,),
+    )
     return cur.fetchone()
 
 def tournament_participants_count(tour_id: int) -> int:
@@ -318,7 +337,7 @@ def build_tournament_text(tour_id: int) -> str:
     row = get_tournament(tour_id)
     if not row:
         return "Турнир не найден"
-    _, title, desc, max_players, end_time, active = row
+    _, title, desc, max_players, end_time, active, _, _ = row
     count = tournament_participants_count(tour_id)
     limit_str = f"{count}/{max_players}" if max_players > 0 else f"{count} (без лимита)"
     left = end_time - now_ts()
@@ -338,6 +357,11 @@ def build_tournament_text(tour_id: int) -> str:
         f"Статус: {status}\n\n"
         f"💎 VIP проходят вне очереди и могут занять место вместо обычного участника."
     )
+
+# ---------- ЗАПОМИНАНИЕ ЧАТОВ ----------
+@dp.message(F.chat.type.in_({"group", "supergroup", "channel"}))
+async def remember_chat(message: Message):
+    save_chat(message.chat.id, message.chat.title)
 
 # ---------- ПОЛЬЗОВАТЕЛЬСКИЕ ХЕНДЛЕРЫ ----------
 @dp.message(Command("start"))
@@ -701,7 +725,7 @@ async def cb_tour_join(call: CallbackQuery):
     row = get_tournament(tour_id)
     if not row:
         await call.answer("Турнир не найден", show_alert=True); return
-    _, title, desc, max_players, end_time, active = row
+    tid, title, desc, max_players, end_time, active, chat_id, msg_id = row
     if not active:
         await call.answer("🔴 Турнир уже завершён.", show_alert=True); return
     if now_ts() > end_time:
@@ -713,19 +737,15 @@ async def cb_tour_join(call: CallbackQuery):
     vip = 1 if is_vip(uid) else 0
     uname = call.from_user.username or call.from_user.full_name
 
-    # места есть — просто добавляем
     if max_players == 0 or count < max_players:
         add_participant(tour_id, uid, uname, vip)
         await call.answer("✅ Ты записан в турнир!", show_alert=True)
     else:
-        # мест нет
         if not vip:
             await call.answer("❌ Мест нет. Но ты можешь купить VIP, чтобы зайти вне очереди!", show_alert=True)
             return
-
-        # VIP вытесняет последнего обычного (у кого is_vip=0 и самый поздний joined_at)
         cur.execute(
-            "SELECT user_id, username FROM tournament_participants "
+            "SELECT user_id FROM tournament_participants "
             "WHERE tournament_id=? AND is_vip=0 ORDER BY joined_at DESC LIMIT 1",
             (tour_id,),
         )
@@ -733,7 +753,7 @@ async def cb_tour_join(call: CallbackQuery):
         if not victim:
             await call.answer("❌ В турнире только VIP — мест нет.", show_alert=True)
             return
-        victim_id, victim_name = victim
+        victim_id = victim[0]
         remove_participant(tour_id, victim_id)
         add_participant(tour_id, uid, uname, 1)
         await call.answer("💎 VIP прошёл вне очереди! Один обычный участник вытеснен.", show_alert=True)
@@ -745,15 +765,20 @@ async def cb_tour_join(call: CallbackQuery):
         except Exception:
             pass
 
-    # обновляем пост
-    text = build_tournament_text(tour_id)
+    # обновляем пост турнира
+    new_text = build_tournament_text(tour_id)
+    kb = tournament_join_kb(tour_id)
+    if chat_id and msg_id:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=msg_id,
+                text=new_text, reply_markup=kb, parse_mode="HTML",
+            )
+        except Exception:
+            pass
     try:
-        await bot.edit_message_text(
-            chat_id=row[6] if len(row) > 6 else call.message.chat.id,
-            message_id=row[7] if len(row) > 7 else call.message.message_id,
-            text=text,
-            reply_markup=tournament_join_kb(tour_id),
-            parse_mode="HTML",
+        await call.message.edit_text(
+            new_text, reply_markup=kb, parse_mode="HTML"
         )
     except Exception:
         pass
@@ -767,7 +792,6 @@ async def cb_tour_admin(call: CallbackQuery, state: FSMContext):
     if action == "join":
         await cb_tour_join(call); return
 
-    # админские действия
     owner_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     if not is_admin(call.from_user.id):
         await call.answer("Только админ", show_alert=True); return
@@ -799,7 +823,7 @@ async def show_tour_participants(call: CallbackQuery, admin_id: int, tour_id: in
     row = get_tournament(tour_id)
     if not row:
         await call.answer("Турнир не найден", show_alert=True); return
-    _, title, desc, max_players, end_time, active = row
+    _, title, desc, max_players, end_time, active, _, _ = row
     players = tournament_participants_list(tour_id)
     lines = []
     for i, (uid, uname, vip, ts) in enumerate(players, 1):
@@ -1021,7 +1045,6 @@ async def tour_duration(message: Message, state: FSMContext):
     mp = data["max_players"]
     end_time = now_ts() + mins * 60
 
-    # разделяем название и описание по первой строке
     lines = announce_text.split("\n", 1)
     title = lines[0].strip()[:64]
     desc = lines[1].strip() if len(lines) > 1 else ""
@@ -1038,7 +1061,7 @@ async def tour_duration(message: Message, state: FSMContext):
     post_text = build_tournament_text(tour_id)
     kb = tournament_join_kb(tour_id)
 
-    # отправляем пост в тот чат, где админ вызвал создание (если это группа/канал — туда; если ЛС — в ЛС)
+    # 1. Текущий чат (откуда админ создавал)
     sent = await message.answer(post_text, reply_markup=kb, parse_mode="HTML")
     cur.execute(
         "UPDATE tournaments SET message_chat_id=?, message_id=? WHERE id=?",
@@ -1046,9 +1069,37 @@ async def tour_duration(message: Message, state: FSMContext):
     )
     conn.commit()
 
+    # 2. Рассылка всем пользователям (ЛС)
+    cur.execute("SELECT user_id FROM users")
+    users = [r[0] for r in cur.fetchall()]
+    sent_users = 0
+    for u in users:
+        if u == message.from_user.id:
+            continue
+        try:
+            await bot.send_message(u, post_text, reply_markup=kb, parse_mode="HTML")
+            sent_users += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
+    # 3. Рассылка во все группы/каналы, где бот был замечен
+    cur.execute("SELECT chat_id FROM chats")
+    chats = [r[0] for r in cur.fetchall()]
+    sent_chats = 0
+    for cid in chats:
+        if cid == sent.chat.id:
+            continue
+        try:
+            await bot.send_message(cid, post_text, reply_markup=kb, parse_mode="HTML")
+            sent_chats += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
     await message.answer(
-        f"✅ Турнир #{tour_id} создан и опубликован.\n"
-        f"Чтобы участники видели кнопку — перешли пост в нужный чат/канал или создай в группе.",
+        f"✅ Турнир #{tour_id} создан.\n"
+        f"Рассылка: {sent_users} пользователям, {sent_chats} чатам/группам.",
         reply_markup=admin_menu_kb(message.from_user.id),
     )
 
