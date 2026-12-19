@@ -22,9 +22,7 @@ ADMIN_IDS = {5402699872, 8920511374}
 WORKER_URL = "https://sslchampionship.tvscientist4.workers.dev"
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://cntapicaklulwluxyxhb.supabase.co")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_secret__-3lwTQ7rYjN0OIAADo9Iw_STVRojZG")
-
-DEBUG_GROUP = os.environ.get("DEBUG_GROUP", "1") == "1"
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "sb_secret_7Rd_emSnTJz0Qlp0TumP3w_6w5TWQth")
 
 logging.basicConfig(level=logging.INFO)
 
@@ -82,7 +80,6 @@ def save_chat(chat_id: int, title: str | None):
         res = supabase.table("chats").select("chat_id").eq("chat_id", chat_id).execute()
         if not res.data:
             supabase.table("chats").insert({"chat_id": chat_id, "title": title or ""}).execute()
-            logging.info(f"💾 Сохранён новый чат: {chat_id} ({title})")
         else:
             supabase.table("chats").update({"title": title or ""}).eq("chat_id", chat_id).execute()
     except Exception as e:
@@ -104,10 +101,17 @@ def is_vip(user_id: int) -> bool:
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
-def change_balance(user_id: int, delta: int):
+def change_balance(user_id: int, delta: int, ttype: str = "admin", reason: str = ""):
     ensure_user(user_id, None)
     bal, _ = get_user(user_id)
     supabase.table("users").update({"balance": bal + delta}).eq("user_id", user_id).execute()
+    try:
+        supabase.table("transactions").insert({
+            "from_id": 0, "to_id": user_id, "amount": delta,
+            "type": ttype, "reason": reason, "created_at": now_ts()
+        }).execute()
+    except Exception:
+        pass
 
 def set_vip(user_id: int, value: int):
     ensure_user(user_id, None)
@@ -246,7 +250,7 @@ def tournament_join_kb(tour_id: int) -> InlineKeyboardMarkup:
 def tournament_admin_kb(owner_id: int, tour_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👥 Участники", callback_data=f"t:list:{owner_id}:{tour_id}")],
-        [InlineKeyboardButton(text="🛑 Завершить", callback_data=f"t:stop:{owner_id}:{tour_id}")],
+        [InlineKeyboardButton(text="🛑 Остановить", callback_data=f"t:stop:{owner_id}:{tour_id}")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{owner_id}:tour_list")],
     ])
 
@@ -356,7 +360,6 @@ async def pin_if_group(chat_id: int, message_id: int):
     if chat_id < 0:
         try:
             await bot.pin_chat_message(chat_id, message_id, disable_notification=True)
-            logging.info(f"📌 Закрепил сообщение {message_id} в чате {chat_id}")
         except Exception as e:
             logging.warning(f"Не смог закрепить сообщение в {chat_id}: {e}")
 
@@ -364,7 +367,6 @@ async def unpin_if_group(chat_id: int, message_id: int):
     if chat_id < 0:
         try:
             await bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
-            logging.info(f"📎 Открепил сообщение {message_id} в чате {chat_id}")
         except Exception as e:
             logging.warning(f"Не смог открепить сообщение в {chat_id}: {e}")
 
@@ -481,7 +483,7 @@ async def cb_buy(call: CallbackQuery, state: FSMContext):
             await call.answer("У тебя уже есть 💎 VIP.", show_alert=True); return
         if bal < price:
             await call.answer(f"Недостаточно PNG Корон! Нужно {crowns(price)}, у тебя {crowns(bal)}", show_alert=True); return
-        change_balance(uid, -price)
+        change_balance(uid, -price, "buy_vip", "Покупка VIP")
         set_vip(uid, 1)
         await call.answer(f"💎 VIP активирован! Списано {crowns(price)}.", show_alert=True)
         await notify_admin_vip(uid, call.from_user.username, price)
@@ -532,7 +534,7 @@ async def buy_comment(message: Message, state: FSMContext):
         await state.clear()
         await message.answer(f"❌ Недостаточно PNG Корон. Нужно {crowns(price)}.", reply_markup=main_menu_kb(uid)); return
 
-    change_balance(uid, -price)
+    change_balance(uid, -price, "buy_" + kind, f"Заказ: {kind}")
     res = supabase.table("orders").insert({
         "user_id": uid, "username": uname, "type": kind,
         "status": "pending", "game_id": gid, "comment": cmt
@@ -608,7 +610,7 @@ async def cb_order(call: CallbackQuery):
     else:
         supabase.table("orders").update({"status": "cancelled"}).eq("id", order_id).execute()
         price = 1 if kind == "rainbow" else 5
-        change_balance(uid, price)
+        change_balance(uid, price, "refund", f"Возврат за заказ #{order_id}")
         await call.message.edit_text(call.message.text + f"\n\n❌ <b>Отклонено</b> (возвращено {crowns(price)})", parse_mode="HTML")
         try: await bot.send_message(uid, f"❌ Твой заказ #{order_id} отклонён. Возвращено {crowns(price)}.")
         except Exception: pass
@@ -655,7 +657,7 @@ async def cb_tour_join(call: CallbackQuery):
     new_text = build_tournament_text(tour_id)
     await update_tournament_messages(tour_id, new_text, reply_markup=tournament_join_kb(tour_id))
 
-# ---------- ТУРНИРЫ: АДМИН ----------
+# ---------- ТУРНИРЫ: АДМИН (СТОП) ----------
 @dp.callback_query(F.data.startswith("t:"))
 async def cb_tour_admin(call: CallbackQuery, state: FSMContext):
     parts = call.data.split(":")
@@ -678,7 +680,7 @@ async def cb_tour_admin(call: CallbackQuery, state: FSMContext):
         final_text = build_tournament_text(tour_id)
         await update_tournament_messages(tour_id, final_text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
         await unpin_tournament_messages(tour_id)
-        await call.answer("🛑 Турнир завершён и откреплён", show_alert=True)
+        await call.answer("🛑 Турнир остановлен и откреплён", show_alert=True)
         await call.message.edit_text(
             final_text + "\n\n📋 <b>Список игроков:</b>\n" + build_players_list(tour_id),
             reply_markup=tournament_admin_kb(uid_admin, tour_id),
@@ -701,6 +703,7 @@ async def show_tour_participants(call: CallbackQuery, admin_id: int, tour_id: in
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Обновить", callback_data=f"t:list:{admin_id}:{tour_id}")],
+        [InlineKeyboardButton(text="🛑 Остановить", callback_data=f"t:stop:{admin_id}:{tour_id}")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{admin_id}:tour_list")],
     ])
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -762,8 +765,8 @@ async def cmd_transfer(message: Message):
         await message.answer("Нельзя перевести самому себе."); return
     if get_balance(uid) < amt:
         await message.answer(f"Недостаточно корон. У тебя {crowns(get_balance(uid))}."); return
-    change_balance(uid, -amt)
-    change_balance(target, amt)
+    change_balance(uid, -amt, "transfer_out", f"Перевод → {target}")
+    change_balance(target, amt, "transfer_in", f"Перевод от {uid}")
     await message.answer(f"✅ Передано {crowns(amt)} пользователю <code>{target}</code>.\nТвой баланс: {crowns(get_balance(uid))}", parse_mode="HTML")
     try:
         await bot.send_message(target, f"🎁 Тебе передали <b>{crowns(amt)}</b>!\nБаланс: <b>{crowns(get_balance(target))}</b>", parse_mode="HTML")
@@ -941,10 +944,10 @@ async def adm_amount(message: Message, state: FSMContext):
         await message.answer("Сумма должна быть > 0. Попробуй ещё раз:", reply_markup=cancel_kb(message.from_user.id)); return
     action = data["action"]; target = data["target"]
     if action == "give":
-        change_balance(target, amt)
+        change_balance(target, amt, "admin_give", "Начисление админом")
         msg = f"✅ Начислено {crowns(amt)} → <code>{target}</code>.\nБаланс: {crowns(get_balance(target))}"
     elif action == "take":
-        change_balance(target, -amt)
+        change_balance(target, -amt, "admin_take", "Списание админом")
         msg = f"✅ Снято {crowns(amt)} у <code>{target}</code>.\nБаланс: {crowns(get_balance(target))}"
     elif action == "setbal":
         ensure_user(target, None)
@@ -955,14 +958,31 @@ async def adm_amount(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(msg, parse_mode="HTML", reply_markup=admin_menu_kb(message.from_user.id))
 
-# ---------- ОТЛАДКА И СОХРАНЕНИЕ ЧАТОВ (В САМОМ КОНЦЕ) ----------
+# ---------- ЗАПОМИНАНИЕ ЧАТОВ ----------
 @dp.message(F.chat.type.in_({"group", "supergroup", "channel"}))
 async def remember_chat(message: Message):
-    if DEBUG_GROUP:
-        logging.info(f"📩 GROUP MSG: chat={message.chat.id} title={message.chat.title!r} type={message.chat.type} text={message.text!r}")
-    if message.text and message.text.startswith("/"):
-        return
     save_chat(message.chat.id, message.chat.title)
+
+# ---------- ПИНГ-ОТВЕТЧИК В ЛС ----------
+@dp.message(F.chat.type == "private", ~F.text.startswith("/"))
+async def private_ping_reply(message: Message, state: FSMContext):
+    current_state = await state.get_state()
+    if current_state is not None:
+        return
+    await message.answer("Что тебе надо? Корон раздобудь а потом возвращайся. Бедолага.")
+
+# ---------- ПИНГ-ОТВЕТЧИК В ГРУППАХ (УПОМИНАНИЕ ИЛИ REPLY) ----------
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def group_ping_reply(message: Message):
+    me = await bot.me()
+    is_ping = False
+    if message.text and f"@{me.username}" in message.text:
+        is_ping = True
+    if message.reply_to_message and message.reply_to_message.from_user:
+        if message.reply_to_message.from_user.id == me.id:
+            is_ping = True
+    if is_ping and not (message.text and message.text.startswith("/")):
+        await message.reply("Что тебе надо? Корон раздобудь а потом возвращайся. Бедолага.")
 
 # ---------- ЗАПУСК ----------
 async def main():
