@@ -820,14 +820,28 @@ async def cb_admin(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 async def show_tournaments_list(call: CallbackQuery, admin_id: int):
-    res = supabase.table("tournaments").select("id,title,max_players,end_time,active").order("id", desc=True).limit(10).execute()
+    try:
+        res = supabase.table("tournaments").select("id,title,max_players,end_time,active").order("id", desc=True).limit(10).execute()
+        rows = res.data or []
+    except Exception as e:
+        logging.warning(f"show_tournaments_list error: {e}")
+        await call.message.edit_text(
+            f"❌ Ошибка загрузки турниров:\n<code>{e}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{admin_id}:tournaments")]
+            ]),
+            parse_mode="HTML"
+        )
+        await call.answer()
+        return
     kb = []
-    for row in (res.data or []):
+    for row in rows:
         st = "🟢" if row.get("active", 1) else "🔴"
         kb.append([InlineKeyboardButton(text=f"{st} #{row['id']} {row['title']}", callback_data=f"t:list:{admin_id}:{row['id']}")])
     kb.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"a:{admin_id}:tournaments")])
-    text = "📋 <b>Турниры</b>\n\nВыбери турнир:" if res.data else "📋 <b>Турниры</b>\n\nПока нет турниров."
+    text = "📋 <b>Турниры</b>\n\nВыбери турнир:" if rows else "📋 <b>Турниры</b>\n\nПока нет турниров."
     await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+    await call.answer()
 
 # ---------- СОЗДАНИЕ ТУРНИРА ----------
 @dp.message(AdminFlow.waiting_announce_text)
@@ -958,11 +972,6 @@ async def adm_amount(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(msg, parse_mode="HTML", reply_markup=admin_menu_kb(message.from_user.id))
 
-# ---------- ЗАПОМИНАНИЕ ЧАТОВ ----------
-@dp.message(F.chat.type.in_({"group", "supergroup", "channel"}))
-async def remember_chat(message: Message):
-    save_chat(message.chat.id, message.chat.title)
-
 # ---------- ПИНГ-ОТВЕТЧИК В ЛС ----------
 @dp.message(F.chat.type == "private", ~F.text.startswith("/"))
 async def private_ping_reply(message: Message, state: FSMContext):
@@ -971,7 +980,7 @@ async def private_ping_reply(message: Message, state: FSMContext):
         return
     await message.answer("Что тебе надо? Корон раздобудь а потом возвращайся. Бедолага.")
 
-# ---------- ПИНГ-ОТВЕТЧИК В ГРУППАХ (УПОМИНАНИЕ ИЛИ REPLY) ----------
+# ---------- ПИНГ-ОТВЕТЧИК В ГРУППАХ (ВЫШЕ remember_chat) ----------
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def group_ping_reply(message: Message):
     me = await bot.me()
@@ -983,6 +992,17 @@ async def group_ping_reply(message: Message):
             is_ping = True
     if is_ping and not (message.text and message.text.startswith("/")):
         await message.reply("Что тебе надо? Корон раздобудь а потом возвращайся. Бедолага.")
+
+# ---------- ЗАПОМИНАНИЕ ЧАТОВ (ПОСЛЕ ПИНГА) ----------
+@dp.message(F.chat.type.in_({"group", "supergroup", "channel"}))
+async def remember_chat(message: Message):
+    me = await bot.me()
+    if message.text and f"@{me.username}" in message.text:
+        return
+    if message.reply_to_message and message.reply_to_message.from_user:
+        if message.reply_to_message.from_user.id == me.id:
+            return
+    save_chat(message.chat.id, message.chat.title)
 
 # ---------- ЗАПУСК ----------
 async def main():
